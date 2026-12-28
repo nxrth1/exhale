@@ -1,0 +1,204 @@
+name: Sync fork and publish ARMv7 release
+
+# Fork-only workflow. It lives in its own file so upstream changes to their release
+# workflows do not conflict with it when this workflow merges upstream into the fork.
+on:
+  schedule:
+    # Daily at 03:23 UTC (06:23 in Nairobi).
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: sync-fork-arm32
+  cancel-in-progress: false
+
+jobs:
+  sync-and-publish:
+    name: Sync upstream and publish ARM32 release
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      UPSTREAM_REPOSITORY: ozyern/exhale
+      UPSTREAM_BRANCH: master
+
+    steps:
+      - name: Check out fork master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Merge upstream into the fork
+        id: sync
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          UPSTREAM_SHA=$(git rev-parse "upstream/${UPSTREAM_BRANCH}")
+          if ! git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
+            echo "Merging upstream ${UPSTREAM_SHA} into fork master"
+            git merge --no-edit "$UPSTREAM_SHA"
+            git push origin HEAD:master
+          else
+            echo "Fork master already includes upstream ${UPSTREAM_SHA}"
+          fi
+          VERSION=$(sed -n 's/^VERSION_MAJOR=//p' version.properties).$(sed -n 's/^VERSION_MINOR=//p' version.properties).$(sed -n 's/^VERSION_PATCH=//p' version.properties)
+          COMMIT=$(git rev-parse HEAD)
+          SHORT=$(git rev-parse --short=8 HEAD)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "short=$SHORT" >> "$GITHUB_OUTPUT"
+          echo "tag=arm32-v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether this commit needs a release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.sync.outputs.tag }}
+          COMMIT: ${{ steps.sync.outputs.commit }}
+          VERSION: ${{ steps.sync.outputs.version }}
+        run: |
+          set -euo pipefail
+          NEEDS="true"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            INFO=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease,body,assets)
+            APK="Exhale-${VERSION}-arm32.apk"
+            if printf '%s' "$INFO" | jq -e --arg commit "$COMMIT" --arg apk "$APK" '
+                .isPrerelease == false and
+                (.body | contains("<!-- arm32-fork-release:" + $commit + " -->")) and
+                ([.assets[].name] | index($apk) != null) and
+                ([.assets[].name] | index("exhale-arm32-gms.apk") != null) and
+                ([.assets[].name] | index("SHA256SUMS.txt") != null)
+              ' >/dev/null; then
+              NEEDS="false"
+            fi
+          fi
+          echo "needs_release=$NEEDS" >> "$GITHUB_OUTPUT"
+          if [ "$NEEDS" = "true" ]; then
+            echo "ARM32 release $TAG will be built for commit $COMMIT." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ARM32 release $TAG is already current for commit $COMMIT; build skipped." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Set up JDK 21
+        if: steps.check.outputs.needs_release == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        if: steps.check.outputs.needs_release == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode fork ARM32 signing key
+        if: steps.check.outputs.needs_release == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ARM32_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ARM32_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ARM32_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ARM32_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in KEYSTORE_BASE64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing fork signing secret: $name"
+              exit 1
+            fi
+          done
+          mkdir -p app/keystore "$HOME/.android"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > app/keystore/release.keystore
+          keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android \
+            -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=Android Debug,O=Android,C=US" -noprompt >/dev/null 2>&1
+
+      - name: Build ARM32 release APK
+        if: steps.check.outputs.needs_release == 'true'
+        env:
+          STORE_PASSWORD: ${{ secrets.ARM32_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ARM32_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ARM32_KEY_PASSWORD }}
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+          GOOGLE_ANDROID_CLIENT_ID: ${{ secrets.GOOGLE_ANDROID_CLIENT_ID }}
+          GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.GOOGLE_DESKTOP_CLIENT_ID }}
+          GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.GOOGLE_DESKTOP_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :app:assembleArm32GmsRelease -PgithubUpdater=true --no-configuration-cache --console=plain --warning-mode summary -x lint
+
+      - name: Verify and package ARM32 release
+        if: steps.check.outputs.needs_release == 'true'
+        env:
+          VERSION: ${{ steps.sync.outputs.version }}
+          COMMIT: ${{ steps.sync.outputs.commit }}
+        run: |
+          set -euo pipefail
+          apk=$(find app/build/outputs/apk/arm32Gms/release -maxdepth 1 -name '*.apk' | head -n 1)
+          test -n "$apk"
+          abis=$(unzip -Z1 "$apk" | sed -n 's#^lib/\([^/]*\)/.*#\1#p' | sort -u)
+          printf 'Native ABIs: %s\n' "$abis"
+          test "$abis" = "armeabi-v7a"
+
+          SIGNER_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$SIGNER_DIR/apksigner" verify --verbose --print-certs "$apk" 2>&1 | tee apksigner.txt
+          if grep -q 'CN=Android Debug' apksigner.txt; then
+            echo "::error::APK was signed with a debug key"
+            exit 1
+          fi
+          grep -q 'CN=Exhale ARM32 Release' apksigner.txt
+
+          mkdir -p dist
+          cp "$apk" "dist/Exhale-${VERSION}-arm32.apk"
+          cp "$apk" dist/exhale-arm32-gms.apk
+          printf '%s\n' "$COMMIT" > dist/BUILD_COMMIT.txt
+          (cd dist && sha256sum "Exhale-${VERSION}-arm32.apk" exhale-arm32-gms.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          {
+            printf '# Exhale %s for ARMv7\n\n' "$VERSION"
+            printf 'Standalone **armeabi-v7a** build for 32-bit ARM phones, published automatically from the [nxrth1/exhale](https://github.com/nxrth1/exhale) fork.\n\n'
+            printf -- '- **Version:** %s\n' "$VERSION"
+            printf -- '- **Fork commit:** `%s`\n' "$COMMIT"
+            printf -- '- **Upstream commit:** `%s`\n' "${{ steps.sync.outputs.upstream_sha }}"
+            printf -- '- **Signing:** fork-specific release key (not debug signed)\n'
+            printf -- '- **Requires:** Android 8.0 or newer and an armeabi-v7a-capable phone\n\n'
+            printf 'Install `Exhale-%s-arm32.apk`. `exhale-arm32-gms.apk` is the same APK under the canonical asset name.\n\n' "$VERSION"
+            printf '<!-- arm32-fork-release:%s -->\n' "$COMMIT"
+            if [ -f ".github/release-notes/v${VERSION}.md" ]; then
+              printf '\n## Upstream release notes\n\n'
+              cat ".github/release-notes/v${VERSION}.md"
+            fi
+          } > dist/RELEASE_NOTES.md
+
+      - name: Publish ARMv7 GitHub release
+        if: steps.check.outputs.needs_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.sync.outputs.version }}
+          TAG: ${{ steps.sync.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+          gh release create "$TAG" \
+            "dist/Exhale-${VERSION}-arm32.apk" \
+            dist/exhale-arm32-gms.apk \
+            dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Exhale ${VERSION} for ARMv7" \
+            --notes-file dist/RELEASE_NOTES.md \
+            --latest
+          echo "Published ARMv7 release $TAG." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove decoded signing material
+        if: always()
+        run: rm -f app/keystore/release.keystore
