@@ -43,7 +43,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.shadow
+import com.ozyern.exhale.ui.component.shadow
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.BlendMode
@@ -1492,10 +1492,12 @@ private fun PlayerV2Content(
                                 // the card is never dimmed on the way.
                                 // Inset rather than moved: a brush is stretched over the scope's own size, so in a
                                 // short window, where the cover shows less than its square, the fade ran on past
-                                // the cover's edge and left a line there.
+                                // the cover's edge and left a line there. Drawn on past that edge, fully erasing,
+                                // so a cover ending part-way through a pixel leaves no hairline either.
                                 inset(left, top) {
                                     drawRect(
                                         brush = heroFootEraser,
+                                        size = androidx.compose.ui.geometry.Size(this.size.width, this.size.height + top),
                                         alpha = mask,
                                         blendMode = BlendMode.DstOut,
                                     )
